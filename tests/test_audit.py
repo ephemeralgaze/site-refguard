@@ -267,6 +267,130 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(run.returncode,2)
         self.assertEqual(target.read_bytes(),before)
 
+
+    def test_suggestions_only_when_unique(self):
+        self.write("index.html",'<img src="assets/bannerr.png"><img src="assets/zzzz.png">'
+                                '<a href="#Intro">x</a><h1 id="intro">t</h1>')
+        self.write("assets/banner.png")
+        by_ref={f.reference:f.suggestion for f in self.audit().findings}
+        self.assertEqual(by_ref["assets/bannerr.png"],"Did you mean: assets/banner.png")
+        self.assertEqual(by_ref["assets/zzzz.png"],"")
+        self.assertEqual(by_ref["#Intro"],"Did you mean: #intro")
+
+    def test_suggestion_index_htm_and_backslash(self):
+        self.write("index.html",'<a href="guide/">g</a><img src="assets\\a.png">')
+        self.write("guide/index.htm","hi")
+        self.write("assets/a.png")
+        suggestions=[f.suggestion for f in self.audit().findings]
+        self.assertIn("Found index.htm; add or rename it to index.html",suggestions)
+        self.assertIn("Did you mean: assets/a.png",suggestions)
+
+    def test_multiline_tag_attribute_lines(self):
+        self.write("index.html",'<img\n alt="x"\n src="gone.png">'
+                                '<div\n style="background:url(gone2.png)">x</div>')
+        self.assertEqual([(f.line,f.reference) for f in self.audit().findings],
+                         [(3,"gone.png"),(4,"gone2.png")])
+
+    def test_html_css_boundary_parsing(self):
+        # Entities, foreign content, picture/srcset, template and noscript
+        # content, CSS custom properties and image-set() are all checked;
+        # script/comment text is not.
+        self.write("index.html",
+                   '<a href="a&amp;b.html">x</a>'
+                   '<svg><image href="gone.svg"/></svg>'
+                   '<picture><source srcset="gone.webp"><img src="ok.png"></picture>'
+                   '<template><img src="gone-template.png"></template>'
+                   '<noscript><img src="gone-noscript.png"></noscript>'
+                   '<script>var s="<img src=gone-script.png>";</script>'
+                   '<!-- <img src="gone-comment.png"> -->'
+                   '<link href="s.css">')
+        self.write("a&b.html")
+        self.write("ok.png")
+        self.write("s.css",':root{--x:url(gone-var.png)}'
+                           'a{background:image-set(url(gone-set.png) 1x)}'
+                           '@import "gone-import.css" screen;')
+        refs={f.reference for f in self.audit().findings}
+        self.assertEqual(refs,{"gone.svg","gone.webp","gone-template.png",
+                               "gone-noscript.png","gone-var.png","gone-set.png",
+                               "gone-import.css"})
+
+    def test_mixed_example_site(self):
+        root=Path(__file__).resolve().parent.parent/"examples"/"mixed"
+        a=Audit(root,"/demo/").run()
+        self.assertEqual(a.files,4)
+        self.assertEqual(len(a.refs),15)
+        self.assertEqual(a.external,1)
+        self.assertEqual(sorted(f.code for f in a.findings),
+                         ["anchor","case","missing","missing","outside"])
+        suggestions={f.reference:f.suggestion for f in a.findings}
+        self.assertEqual(suggestions["assets/bannerr.png"],
+                         "Did you mean: assets/banner.png")
+
+    def test_old_baseline_without_suggestion_field(self):
+        self.write("index.html",'<img src="old.png">')
+        baseline={"schema_version":1,"findings":[
+            {"code":"missing","source":"index.html","line":9,
+             "reference":"old.png","detail":"Not found: old.png"}]}
+        a=self.audit().apply_baseline(baseline)
+        self.assertEqual(a.new_findings,[])
+        self.assertIn("suggestion",a.document()["findings"][0])
+
+    def test_quoted_attribute_does_not_fake_reference_line(self):
+        self.write("index.html", '<img alt="fake src=whatever"\n src="gone.png">')
+        self.assertEqual([(f.line,f.reference) for f in self.audit().findings],
+                         [(2,"gone.png")])
+
+    def test_suggestions_require_complete_unique_target(self):
+        self.write("index.html", '<img src="asssets/missing.png">'
+                                '<img src="assets/pic.png">'
+                                '<a href="#Intro-X">x</a>'
+                                '<h1 id="intro-x">a</h1><h2 id="intro_x">b</h2>')
+        self.write("assets/pic.jpg")
+        self.write("assets/pic1.png")
+        self.assertTrue(all(not f.suggestion for f in self.audit().findings))
+
+    def test_encoded_backslash_suggestion_preserves_query(self):
+        self.write("index.html", '<img src="assets%5Ca.png?encoded=%5C">')
+        self.write("assets/a.png")
+        self.assertEqual(self.audit().findings[0].suggestion,
+                         "Did you mean: assets/a.png?encoded=%5C")
+
+    def test_cached_targets_keep_independent_occurrences_and_fragments(self):
+        self.write("index.html", '<img src="absent.png"><img src="absent.png">'
+                                '<a href="guide.html#ok">a</a>'
+                                '<a href="guide.html#no">b</a>')
+        self.write("guide.html", '<h1 id="ok">ok</h1>')
+        a=self.audit()
+        self.assertEqual(sorted(f.code for f in a.findings),["anchor","missing","missing"])
+
+    def test_suggestion_does_not_follow_outside_alias(self):
+        outside=Path(self.tmp.name)/"outside"
+        outside.mkdir()
+        (outside/"sentinel.png").write_text("synthetic",encoding="utf-8")
+        alias=self.root/"external"
+        try:
+            if os.name=="nt":
+                result=subprocess.run(["cmd.exe","/d","/c","mklink","/J",str(alias),str(outside)],
+                                      capture_output=True)
+                if result.returncode:
+                    self.skipTest("Junction creation unavailable")
+            else:
+                alias.symlink_to(outside, target_is_directory=True)
+        except OSError:
+            self.skipTest("Alias creation unavailable")
+        try:
+            self.write("index.html", '<img src="externall/sentinel.png">'
+                                    '<img src="external/sentinel.png">'
+                                    '<img src="external/sentinel.png">')
+            findings=self.audit().findings
+            self.assertEqual(sorted(f.code for f in findings),["missing","outside","outside"])
+            self.assertTrue(all(not f.suggestion for f in findings))
+        finally:
+            if os.name=="nt":
+                alias.rmdir()
+            else:
+                alias.unlink()
+
     def test_cli_clean(self):
         self.write("index.html","<h1>Clean</h1>")
         run=subprocess.run([sys.executable,"-m","refguard",str(self.root)],capture_output=True,text=True)

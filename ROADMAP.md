@@ -8,13 +8,13 @@ This is a forward-looking plan, not a record of work completed in previous weeks
 - [x] Optional baseline for CI regression checks.
 - [x] Local regression tests and synthetic example.
 - [ ] Run the CI matrix on GitHub and fix any platform-specific failures.
-- [ ] Independent code review, especially parser and symlink edge cases.
+- [x] Independent code review, especially parser and symlink edge cases.
 
 ## Week 2 — parser and portability improvements
-- [ ] Add regression fixtures for difficult srcset, CSS escapes, HTML base paths and percent-encoded URL segments.
+- [x] Add regression fixtures for difficult srcset, CSS escapes, HTML base paths and percent-encoded URL segments.
 - [ ] Compare case-sensitive and case-insensitive behavior on real Windows, macOS and Linux runners.
-- [ ] Profile realistic static builds and document performance and limitations rather than claiming unsupported scale.
-- [ ] Improve human-readable diagnostics and actionable path suggestions.
+- [x] Profile a synthetic static build with a repeatable script (`tools/benchmark.py`) and document performance and limitations rather than claiming unsupported scale. Real-world builds are not yet profiled.
+- [x] Improve human-readable diagnostics and actionable path suggestions (unique-candidate suggestions, attribute-level line numbers).
 
 ## Week 3 — developer workflow
 - [ ] Add a clean end-to-end CI example from a generated static site.

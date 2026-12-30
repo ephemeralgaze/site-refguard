@@ -9,6 +9,7 @@ import os
 import re
 import stat
 import sys
+import unicodedata
 from dataclasses import asdict, dataclass
 from html.parser import HTMLParser
 from pathlib import Path
@@ -39,6 +40,9 @@ class Finding:
     line: int
     reference: str
     detail: str
+    # Deterministic, actionable fix when one is certain; "" when it is not.
+    # Suggestions are advice only: the scanner never modifies the site.
+    suggestion: str = ""
 
 def _css_unescape(value: str) -> str:
     """Resolve CSS backslash escapes in a string or unquoted URL token."""
@@ -233,6 +237,20 @@ class HTMLRefs(HTMLParser):
         attrs = list(unique.items())
         vals = unique
         line = self.getpos()[0]
+        raw_tag = self.get_starttag_text() or ""
+        # Tokenize attributes in order, consuming quoted values in full so
+        # text such as alt="fake src=x" cannot masquerade as an attribute.
+        tag_end = re.match(r"<[^\s/>]+", raw_tag)
+        positions = {}
+        if tag_end:
+            pattern = re.compile(r"""([^\s=/>]+)(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?""")
+            for match in pattern.finditer(raw_tag, tag_end.end()):
+                positions.setdefault(match.group(1).lower(),
+                                     line + raw_tag.count("\n", 0, match.start(1)))
+
+        def attr_line(attr):
+            return positions.get(attr, line)
+
         if vals.get("id"):
             self.anchors.add(vals["id"])
         if tag == "a" and vals.get("name"):
@@ -245,11 +263,11 @@ class HTMLRefs(HTMLParser):
             if attr in {"src", "href", "poster", "data", "xlink:href"}:
                 if tag=="base" or (attr=="data" and tag!="object"):
                     continue
-                self.refs.append(Reference(self.source,line,value,tag+":"+attr))
+                self.refs.append(Reference(self.source,attr_line(attr),value,tag+":"+attr))
             elif attr in {"srcset","imagesrcset"}:
-                self.refs.extend(Reference(self.source,line,v,tag+":"+attr) for v in srcset_urls(value))
+                self.refs.extend(Reference(self.source,attr_line(attr),v,tag+":"+attr) for v in srcset_urls(value))
             elif attr == "style":
-                self.refs.extend(css_references(value,self.source,line))
+                self.refs.extend(css_references(value,self.source,attr_line(attr)))
         if tag == "style":
             self.style=True
 
@@ -278,9 +296,11 @@ class Audit:
         self.baseline_applied=False
         self.new_findings: list[Finding] = []
         self._directory_cache: dict[Path, tuple] = {}
+        self._target_cache: dict[tuple, tuple] = {}
+        self._source_base_cache: dict[str, tuple] = {}
 
-    def add(self, code, ref, detail):
-        self.findings.append(Finding(code,ref.source,ref.line,ref.value,detail))
+    def add(self, code, ref, detail, suggestion=""):
+        self.findings.append(Finding(code,ref.source,ref.line,ref.value,detail,suggestion))
 
     @staticmethod
     def linklike(path: Path) -> bool:
@@ -328,6 +348,14 @@ class Audit:
 
     def source_base(self, ref):
         """Return directory, external flag, and document target for a fragment."""
+        cached=self._source_base_cache.get(ref.source)
+        if cached is not None:
+            return cached
+        result=self._source_base(ref)
+        self._source_base_cache[ref.source]=result
+        return result
+
+    def _source_base(self, ref):
         source=ref.source
         source_parts=source.split("/")
         base=self.html.get(source)
@@ -380,6 +408,130 @@ class Audit:
         except (ValueError,RuntimeError,OSError):
             return True
 
+
+    @staticmethod
+    def _edit_distance_one(a, b):
+        if abs(len(a)-len(b))>1:
+            return False
+        if len(a)>len(b):
+            a,b=b,a
+        i=j=edits=0
+        while i<len(a) and j<len(b):
+            if a[i]==b[j]:
+                i+=1; j+=1
+            else:
+                edits+=1
+                if edits>1:
+                    return False
+                if len(a)==len(b):
+                    i+=1
+                j+=1
+        return edits+(len(b)-j)<=1
+
+    def _suggestion_target_exists(self, parts, trailing):
+        # Validate the complete proposed path, never descending through an
+        # out-of-root alias. Only advise on exact-case existing targets.
+        current = self.root
+        for part in parts:
+            if part not in self.directory(current)[1]:
+                return False
+            current = current / part
+            if self.escapes(current):
+                return False
+        if current.is_dir():
+            if "index.html" not in self.directory(current)[1]:
+                return False
+            current = current / "index.html"
+            if self.escapes(current):
+                return False
+        elif trailing:
+            return False
+        return current.is_file()
+
+    def _missing_suggestion(self, names, actual, norm, index, trailing):
+        """Offer only one plausible candidate with a complete in-root target."""
+        part = norm[index]
+        normalized = {n for n in names
+                      if unicodedata.normalize("NFC", n) == unicodedata.normalize("NFC", part)}
+        stem = Path(part).stem
+        same_stem = {n for n in names if Path(n).stem == stem and n != part} if stem else set()
+        near = {n for n in names if self._edit_distance_one(part, n)} if len(names) <= 2000 else set()
+        candidates = normalized | same_stem | near
+        if len(candidates) != 1:
+            return ""
+        components = actual + [next(iter(candidates))] + norm[index+1:]
+        if not self._suggestion_target_exists(components, trailing):
+            return ""
+        return "Did you mean: " + "/".join(components)
+
+    def _resolve_target(self, norm, trailing):
+        """Filesystem outcome for a normalized in-root path (cached).
+
+        Returns (code, detail, suggestion, actual_path, current, wrong_case);
+        code is "" when the target is an existing regular file. Repeated
+        references to the same asset are common in generated sites, and the
+        outcome depends only on the normalized path, so it is memoized.
+        Root-escape checks still run for every uncached path component.
+        """
+        key=(tuple(norm),trailing)
+        if key in self._target_cache:
+            return self._target_cache[key]
+        current=self.root
+        actual=[]
+        wrong_case=False
+        result=None
+        for index,part in enumerate(norm):
+            names,exact,folded=self.directory(current)
+            if part not in exact:
+                matches=folded.get(part.casefold(),[])
+                if len(matches)==1:
+                    part=matches[0]
+                    wrong_case=True
+                elif len(matches)>1:
+                    result=("case","Ambiguous case: "+"/".join(norm)
+                            +" matches "+", ".join(matches),"",None,None,False)
+                    break
+                else:
+                    result=("missing","Not found: "+"/".join(norm),
+                            self._missing_suggestion(names,actual,norm,index,trailing),
+                            None,None,False)
+                    break
+            current=current/part
+            actual.append(part)
+            if self.escapes(current):
+                result=("outside","Symlink escapes published root","",None,None,False)
+                break
+        if result is None:
+            if current.is_dir():
+                names=self.names(current)
+                indices=[n for n in names if n.casefold()=="index.html"]
+                if "index.html" in names:
+                    index="index.html"
+                elif len(indices)==1:
+                    index=indices[0]
+                    wrong_case=True
+                else:
+                    suggestion=""
+                    if ("index.htm" in names and not self.escapes(current/"index.htm")
+                            and (current/"index.htm").is_file() and not indices):
+                        suggestion="Found index.htm; add or rename it to index.html"
+                    result=("directory","Directory lacks index.html: "+"/".join(actual),
+                            suggestion,None,None,False)
+                if result is None:
+                    current=current/index
+                    actual.append(index)
+                    if self.escapes(current):
+                        result=("outside","Index symlink escapes published root",
+                                "",None,None,False)
+            elif trailing:
+                result=("missing","Not a directory: "+"/".join(actual),"",None,None,False)
+            if result is None and not current.is_file():
+                result=("missing","Not a regular file: "+"/".join(actual),"",None,None,False)
+            if result is None:
+                result=("", "", "", "/".join(actual), current, wrong_case)
+        self._target_cache[key]=result
+        return result
+
     def resolve(self, ref):
         raw=ref.value.strip()
         if not raw:
@@ -398,7 +550,12 @@ class Audit:
             self.add("invalid",ref,"NUL in path")
             return
         if "\\" in path:
-            self.add("invalid",ref,"Use forward slashes in web URLs")
+            corrected = re.sub(r"(?i)%5c|\\", "/", url.path)
+            suggestion = ""
+            if not corrected.startswith("//"):
+                from urllib.parse import urlunsplit
+                suggestion = "Did you mean: " + urlunsplit(url._replace(path=corrected))
+            self.add("invalid",ref,"Use forward slashes in web URLs",suggestion)
             return
         base,external,document=self.source_base(ref)
         if external:
@@ -431,51 +588,12 @@ class Audit:
                 norm.pop()
             else:
                 norm.append(part)
-        current=self.root
-        actual=[]
-        wrong_case=False
-        for part in norm:
-            _,exact,folded=self.directory(current)
-            if part not in exact:
-                matches=folded.get(part.casefold(),[])
-                if len(matches)==1:
-                    part=matches[0]
-                    wrong_case=True
-                elif len(matches)>1:
-                    self.add("case",ref,"Ambiguous case: "+"/".join(norm)
-                             +" matches "+", ".join(matches))
-                    return
-                else:
-                    self.add("missing",ref,"Not found: "+"/".join(norm))
-                    return
-            current=current/part
-            actual.append(part)
-            if self.escapes(current):
-                self.add("outside",ref,"Symlink escapes published root")
-                return
-        if current.is_dir():
-            names=self.names(current)
-            indices=[n for n in names if n.casefold()=="index.html"]
-            if "index.html" in names:
-                index="index.html"
-            elif len(indices)==1:
-                index=indices[0]
-                wrong_case=True
-            else:
-                self.add("directory",ref,"Directory lacks index.html: "+"/".join(actual))
-                return
-            current=current/index
-            actual.append(index)
-            if self.escapes(current):
-                self.add("outside",ref,"Index symlink escapes published root")
-                return
-        elif path.endswith("/") or path.endswith("/."):
-            self.add("missing",ref,"Not a directory: "+"/".join(actual))
+        trailing=path.endswith("/") or path.endswith("/.")
+        code,detail,suggestion,actual_path,current,wrong_case=\
+            self._resolve_target(norm,trailing)
+        if code:
+            self.add(code,ref,detail,suggestion)
             return
-        if not current.is_file():
-            self.add("missing",ref,"Not a regular file: "+"/".join(actual))
-            return
-        actual_path="/".join(actual)
         if wrong_case:
             self.add("case",ref,"Use exact case: "+actual_path)
         fragment=unquote(url.fragment)
@@ -488,8 +606,12 @@ class Audit:
                 except (ValueError,RuntimeError,OSError):
                     target=actual_path
             if target in self.html and fragment not in self.html[target].anchors:
-                self.add("anchor",ref,"No matching id/name in "+actual_path+"#"+fragment)
-
+                anchors=self.html[target].anchors
+                squashed=lambda value: value.casefold().replace("-","_").replace(" ","_")
+                matches=[a for a in anchors if squashed(a)==squashed(fragment)]
+                suggestion="Did you mean: #"+quote(matches[0], safe="") if len(matches)==1 else ""
+                self.add("anchor",ref,"No matching id/name in "+actual_path+"#"+fragment,
+                         suggestion)
     def run(self):
         self.load()
         for ref in self.refs:
@@ -537,7 +659,7 @@ class Audit:
                     {"id":code,"shortDescription":{"text":name}} for code,name in RULES.items()]}},
                     "properties":{"baselineApplied":self.baseline_applied,"existingFindings":len(self.findings)-len(self.new_findings)},
                     "results":[{"ruleId":f.code,"level":"error",
-                      "message":{"text":f.reference+" — "+f.detail},
+                      "message":{"text":f.reference+" — "+f.detail+(" ("+f.suggestion+")" if f.suggestion else "")},
                       "locations":[{"physicalLocation":{"artifactLocation":{"uri":quote(f.source,safe="/")},
                       "region":{"startLine":max(1,f.line)}}}]} for f in self.new_findings]}]}
 
@@ -566,7 +688,9 @@ def main(argv=None):
     elif args.format=="sarif":
         report=json.dumps(audit.sarif(),ensure_ascii=False,indent=2)
     else:
-        lines=[f"{f.source}:{f.line}: [{f.code}] {f.reference!r}: {f.detail}" for f in audit.new_findings]
+        lines=[f"{f.source}:{f.line}: [{f.code}] {f.reference!r}: {f.detail}"
+               + (f" ({f.suggestion})" if f.suggestion else "")
+               for f in audit.new_findings]
         lines.append(f"Scanned {audit.files} files / {len(audit.refs)} references; {audit.external} external skipped; {len(audit.findings)} finding(s).")
         if audit.baseline_applied:
             lines.append(f"Baseline: {len(audit.findings)-len(audit.new_findings)} known; {len(audit.new_findings)} new finding(s).")
